@@ -35,14 +35,14 @@ Both hooks send the same wire envelope to the broker (`agent_name = "copilot"`);
 
 | Falco verdict | `preToolUse` | `permissionRequest` |
 |---------------|--------------|---------------------|
-| `allow` | 	{"permissionDecision":"allow"} | 	{"behavior":"allow"} |
+| `allow` | 	{"permissionDecision":"allow","permissionDecisionReason":""} | 	{"behavior":"allow"} |
 | `deny` | 	{"permissionDecision":"deny","permissionDecisionReason":"..."} | {"behavior":"deny","message":"..."} |
 | `ask` | {"permissionDecision":"ask","permissionDecisionReason":"..."} | {"behavior":"deny","message":"..."} |
 | `defer` | *(no output — falls through to normal permission flow)* | *(no output — falls through to normal permission flow)* |
 
 ### Defer: step aside for both hooks
 
-The broker's `defer` (the no-rule-match floor when `default_action = defer`, and the monitor/passthrough resolution) emits **no output** from the interceptor for both `preToolUse` and `permissionRequest`. This causes Copilot to fall through to its own permission flow (prompting, auto-allow, etc.). By contrast, when Falco rules return `allow` or the broker's `default_action = allow`, the interceptor emits an explicit allow (`{"behavior":"allow"}` for permissionRequest, `{"permissionDecision":"allow"}` for preToolUse), which short-circuits the normal permission flow — useful in `-p` (pipe) mode and other non-interactive CI usages.
+The broker's `defer` (the no-rule-match floor when `default_action = defer`, and the monitor/passthrough resolution) emits **no output** from the interceptor for both `preToolUse` and `permissionRequest`. This causes Copilot to fall through to its own permission flow (prompting, auto-allow, etc.). By contrast, when Falco rules return `allow` or the broker's `default_action = allow`, the interceptor emits an explicit allow (`{"behavior":"allow"}` for permissionRequest, `{"permissionDecision":"allow","permissionDecisionReason":""}` for preToolUse), which short-circuits the normal permission flow — useful in `-p` (pipe) mode and other non-interactive CI usages.
 
 ## Wire shape (Copilot → interceptor)
 
@@ -75,7 +75,16 @@ Copilot sends **camelCase** JSON over stdin.
 }
 ```
 
-Note the structural difference: `permissionRequest` uses a top-level `hookName` field (instead of `sessionId`-level naming), and its `toolName` + `toolInput` fields parallel the `tool_name`/`tool_input` shape from the Codex wire format. The interceptor normalizes both shapes into the same internal representation before forwarding to the broker.
+Note the structural difference: `permissionRequest` uses a top-level `hookName` field (instead of `sessionId`-level naming), and its `toolName` + `toolInput` fields parallel the `tool_name`/`tool_input` shape from the Codex wire format. The interceptor normalizes both shapes into the same internal representation before forwarding to the broker:
+
+- `hookName` → `hook_event_name` (PascalCase: `"PreToolUse"` or `"PermissionRequest"`)
+- `toolArgs` (JSON string) → `tool_input` (parsed JSON object). If parsing fails, the original string value is preserved as a fallback.
+- `toolInput` (parsed object) → `tool_input` (passed through as-is)
+- `sessionId` → `id` (correlation ID; falls back to `"unknown"` if empty)
+- `toolName` → `tool_name`, `cwd` → `cwd` (passed through)
+- `permission_mode` and `tool_use_id` are set to empty strings (not provided by Copilot)
+
+The wire envelope also includes `version: 1` and `agent_pid`
 
 ## Wire shape (interceptor → Copilot)
 
@@ -145,7 +154,7 @@ If you'd rather hand-roll the config — for example to bind it to a specific to
 | `PREMPTI_SOCKET` | `~/.prempti/run/broker.sock` (Unix) / `%LOCALAPPDATA%/prempti/run/broker.sock` (Windows) | Broker socket path |
 | `PREMPTI_TIMEOUT_MS` | `5000` | Socket timeout in ms |
 | `PREMPTI_INPUT_MAX_BYTES` | `4194304` (4 MiB) | Stdin cap. Clamped to `[4 KiB, 64 MiB]`. Raise this (and the plugin's `max_request_bytes`) to support large tool input envelopes. |
-| `PREMPTI_FAIL_OPEN` | `0` | When set to `1`/`true`, broker communication failures allow the tool call instead of denying it |
+| `PREMPTI_FAIL_OPEN` | `0` | When set to `1`/`true`, broker communication failures emit empty stdout (defer) instead of denying it |
 
 Boolean values accept `1`, `true`, `yes`, `on` (case-insensitive, whitespace trimmed).
 
