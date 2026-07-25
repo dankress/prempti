@@ -106,10 +106,10 @@ A custom user rule that asks for confirmation before the agent edits a dependenc
 - rule: Ask before modifying dependency lockfiles
   desc: Require confirmation before the agent edits a generated lockfile.
   condition: >
-     is_write_tool
-     and tool.real_file_path != ""
-     and (tool.file_name in (dependency_lockfiles)
-          or basename(tool.real_file_path) in (dependency_lockfiles))
+    is_write_tool
+    and tool.real_file_path != ""
+    and (tool.file_name in (dependency_lockfiles)
+        or basename(tool.real_file_path) in (dependency_lockfiles))
   output: >
     Falco requires confirmation before modifying dependency lockfile %tool.real_file_path
   priority: WARNING
