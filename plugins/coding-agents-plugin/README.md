@@ -18,7 +18,7 @@ Output: `target/release/libcoding_agent.so` (Linux) / `.dylib` (macOS)
 
 The plugin runs inside Falco and manages three background responsibilities:
 
-1. **Unix socket server** — accepts interceptor connections, assigns a `correlation.id`, enqueues events
+1. **Unix socket server** — accepts interceptor connections, assigns a random per-request `correlation.id`, enqueues events
 2. **Falco source plugin** — delivers events to the rule engine via `next_batch`
 3. **HTTP alert receiver** — receives Falco alerts via `http_output`, resolves verdicts back to interceptors
 
@@ -26,22 +26,29 @@ The plugin runs inside Falco and manages three background responsibilities:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `correlation.id` | u64 | Broker-assigned unique ID (always > 0) |
+| `correlation.id` | u64 | Broker-assigned cryptographically random correlation nonce (always > 0) |
 | `agent.name` | string | Coding agent identifier |
 | `agent.os` | string | Host OS — `linux`, `macos`, `windows`, or `unknown` (static per build) |
 | `agent.pid` | u64 | PID of the agent process that invoked the hook; `0` when the platform lookup fails |
 | `agent.hook_event_name` | string | Hook lifecycle point |
 | `agent.session_id` | string | Session identifier |
+| `agent.model` | string | Model identifier (Codex-only; empty for Claude Code) |
+| `agent.turn_id` | string | Turn identifier within a session (Codex-only; empty for Claude Code) |
 | `agent.permission_mode` | string | Session permission mode (e.g. `default`, `acceptEdits`, `bypassPermissions`) |
 | `agent.transcript_path` | string | Session transcript file path (empty when the agent reports `null`) |
 | `agent.cwd` | string | Working directory (raw) |
 | `agent.real_cwd` | string | Working directory (resolved) |
+| `agent.real_cwd_prefix` | string | Resolved working directory with a trailing `/` for safe prefix matching |
 | `tool.use_id` | string | Tool call ID from Claude Code (raw) |
 | `tool.name` | string | Tool name |
 | `tool.input` | string | Full tool input as JSON |
 | `tool.input_command` | string | Shell command (Bash only) |
 | `tool.file_path` | string | File path (raw, Write/Edit/Read) |
+| `tool.file_name` | string | Final component of the file path before symlink resolution |
 | `tool.real_file_path` | string | File path (resolved, Write/Edit/Read) |
+| `tool.patch_op` | string | Codex `apply_patch` operation (`Add`, `Update`, `Delete`, or `Move`; empty otherwise) |
+
+The HTTP receiver binds only to loopback and is intentionally unauthenticated. Random correlation IDs mitigate blind guessing; they do not authenticate alerts if another local process learns a live ID.
 
 ## Configuration
 

@@ -1,6 +1,7 @@
 use falco_event::fields::{FromBytes, FromBytesError, ToBytes};
 use falco_plugin::event::EventSource;
 use serde::Deserialize;
+use std::ffi::OsString;
 use std::io::Write as IoWrite;
 use std::path::{Component, Path, PathBuf};
 
@@ -50,7 +51,7 @@ pub struct InterceptorRequest {
 
 /// Parsed event data queued for Falco.
 pub struct EventData {
-    /// Broker-assigned correlation ID (monotonic counter, always > 0).
+    /// Broker-assigned cryptographically random correlation nonce (always > 0).
     pub correlation_id: u64,
     /// Agent name (e.g., "claude_code").
     pub agent_name: String,
@@ -94,8 +95,11 @@ struct ParsedFields {
     // Raw paths (as reported by Claude Code)
     cwd: String,
     file_path: String,
+    // Final component of the access path, before symlink resolution.
+    file_name: String,
     // Resolved paths (canonicalized or lexically normalized)
     real_cwd: String,
+    real_cwd_prefix: String,
     real_file_path: String,
     // Other fields
     tool_name: String,
@@ -256,9 +260,11 @@ impl ParsedEvent {
         } else {
             extract_raw_file_path(&tool_name, &tool_input)
         };
+        let file_name = access_file_name(&file_path);
 
         // Resolved paths — canonicalized with lexical normalization fallback.
         let real_cwd = resolve_path(&cwd);
+        let real_cwd_prefix = directory_prefix(&real_cwd);
         let real_file_path = resolve_file_path(&file_path, &real_cwd);
 
         let tool_input_command = extract_command(&tool_name, &tool_input);
@@ -278,7 +284,9 @@ impl ParsedEvent {
             patch_path,
             cwd,
             file_path,
+            file_name,
             real_cwd,
+            real_cwd_prefix,
             real_file_path,
             tool_name,
             tool_input,
@@ -347,6 +355,11 @@ impl ParsedEvent {
         self.ensure_parsed(payload).map(|f| f.real_cwd.as_str())
     }
 
+    pub fn real_cwd_prefix(&mut self, payload: &[u8]) -> Option<&str> {
+        self.ensure_parsed(payload)
+            .map(|f| f.real_cwd_prefix.as_str())
+    }
+
     pub fn tool_name(&mut self, payload: &[u8]) -> Option<&str> {
         self.ensure_parsed(payload).map(|f| f.tool_name.as_str())
     }
@@ -363,6 +376,10 @@ impl ParsedEvent {
 
     pub fn file_path(&mut self, payload: &[u8]) -> Option<&str> {
         self.ensure_parsed(payload).map(|f| f.file_path.as_str())
+    }
+
+    pub fn file_name(&mut self, payload: &[u8]) -> Option<&str> {
+        self.ensure_parsed(payload).map(|f| f.file_name.as_str())
     }
 
     pub fn real_file_path(&mut self, payload: &[u8]) -> Option<&str> {
@@ -404,6 +421,29 @@ fn extract_raw_file_path(tool_name: &str, tool_input: &serde_json::Value) -> Str
         .to_string()
 }
 
+/// Return the final component of the path as the agent addressed it.
+///
+/// This deliberately runs before canonicalization. Name-based policies need
+/// both this access name (so a sensitive symlink alias cannot hide behind an
+/// innocuous target name) and the canonical target basename (so an innocuous
+/// alias cannot hide a sensitive target).
+fn access_file_name(file_path: &str) -> String {
+    Path::new(file_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Return a normalized directory prefix suitable for path-segment-aware
+/// `startswith` comparisons in Falco rules.
+fn directory_prefix(path: &str) -> String {
+    if path.is_empty() || path.ends_with('/') {
+        path.to_string()
+    } else {
+        format!("{path}/")
+    }
+}
+
 /// Normalize a path lexically: resolve `.` and `..` without touching the filesystem.
 /// Never pops past the root (/ on Unix, C:\ on Windows) — mirrors filesystem behavior.
 fn normalize_path(path: &Path) -> PathBuf {
@@ -440,13 +480,15 @@ fn normalize_separators(path: String) -> String {
     }
 }
 
-/// Resolve a single path: canonicalize if possible, otherwise lexically normalize.
+/// Resolve a single path, including through its nearest existing ancestor.
 fn resolve_path(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    // Try filesystem canonicalization first (resolves symlinks).
-    if let Ok(resolved) = std::fs::canonicalize(raw) {
+    // The cwd itself may not exist yet. Resolve any existing symlinked
+    // ancestor so cwd and file paths use the same canonical namespace (for
+    // example, /tmp and /private/tmp on macOS).
+    if let Some(resolved) = canonicalize_allow_missing(Path::new(raw)) {
         return normalize_separators(resolved.to_string_lossy().into_owned());
     }
     // Fallback: lexical normalization only.
@@ -470,12 +512,74 @@ fn resolve_file_path(file_path: &str, resolved_cwd: &str) -> String {
         p.push(file_path);
         p
     };
-    // Try filesystem canonicalization first.
-    if let Ok(resolved) = std::fs::canonicalize(&abs) {
+    // Resolve every existing ancestor before appending a missing suffix. A
+    // plain canonicalize(&abs) fails for new Write/Add targets, which used to
+    // leave symlinked parent directories unresolved. For example, with
+    // `project/link -> ~/.ssh`, a new `project/link/key` was incorrectly
+    // reported as being inside `project` rather than under `~/.ssh`.
+    if let Some(resolved) = canonicalize_allow_missing(&abs) {
         return normalize_separators(resolved.to_string_lossy().into_owned());
     }
     // Fallback: lexical normalization.
     normalize_separators(normalize_path(&abs).to_string_lossy().into_owned())
+}
+
+/// Canonicalize a path even when its final components do not exist yet.
+///
+/// The nearest existing ancestor is found iteratively and canonicalized once,
+/// then the missing suffix is appended lexically. Broken final symlinks are
+/// followed explicitly because `canonicalize` reports them as `NotFound`.
+/// Limit explicit symlink traversal to the conventional operating-system
+/// maximum so a cycle degrades to the caller's lexical fallback.
+fn canonicalize_allow_missing(path: &Path) -> Option<PathBuf> {
+    const MAX_SYMLINK_DEPTH: usize = 40;
+    let mut current = path.to_path_buf();
+    let mut missing_suffix = Vec::<OsString>::new();
+    let mut symlink_depth = 0;
+
+    loop {
+        // Peel missing components without recursively canonicalizing every
+        // parent. This bounds stack use and performs one metadata lookup per
+        // missing component instead of repeatedly walking the entire prefix.
+        loop {
+            match std::fs::symlink_metadata(&current) {
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing_suffix.push(current.file_name()?.to_owned());
+                    current = current.parent()?.to_path_buf();
+                }
+                Err(_) => return None,
+            }
+        }
+
+        match std::fs::canonicalize(&current) {
+            Ok(mut resolved) => {
+                while let Some(component) = missing_suffix.pop() {
+                    resolved.push(component);
+                }
+                return Some(normalize_path(&resolved));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+
+        if symlink_depth >= MAX_SYMLINK_DEPTH {
+            return None;
+        }
+
+        let metadata = std::fs::symlink_metadata(&current).ok()?;
+        if !metadata.file_type().is_symlink() {
+            return None;
+        }
+
+        let target = std::fs::read_link(&current).ok()?;
+        current = if target.is_absolute() {
+            target
+        } else {
+            current.parent()?.join(target)
+        };
+        symlink_depth += 1;
+    }
 }
 
 #[cfg(test)]
@@ -544,6 +648,18 @@ mod tests {
     #[test]
     fn normalize_path_single_dotdot() {
         assert_eq!(normalize_path(Path::new("..")), PathBuf::from(""));
+    }
+
+    #[test]
+    fn directory_prefix_adds_exactly_one_separator() {
+        assert_eq!(
+            directory_prefix("/home/user/project"),
+            "/home/user/project/"
+        );
+        assert_eq!(directory_prefix("/"), "/");
+        assert_eq!(directory_prefix(""), "");
+        assert_eq!(directory_prefix("C:/Users/project"), "C:/Users/project/");
+        assert_eq!(directory_prefix("C:/"), "C:/");
     }
 
     #[cfg(windows)]
@@ -671,6 +787,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn access_file_name_uses_the_unresolved_path() {
+        assert_eq!(access_file_name("/project/config/.env"), ".env");
+        assert_eq!(access_file_name("relative/Cargo.lock"), "Cargo.lock");
+        assert_eq!(access_file_name(""), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn access_file_name_handles_windows_separators() {
+        assert_eq!(access_file_name(r"C:\project\config\.env"), ".env");
+    }
+
     // ------------------------------------------------------------------
     // resolve_path / resolve_file_path
     // ------------------------------------------------------------------
@@ -697,6 +826,27 @@ mod tests {
         assert_eq!(resolve_path(""), "");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn resolve_path_canonicalizes_symlinked_ancestor_for_missing_suffix() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "prempti-resolve-cwd-symlink-{}",
+            std::process::id()
+        ));
+        let target = root.join("target");
+        let link = root.join("link");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&target).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let resolved = resolve_path(&link.join("missing/project").to_string_lossy());
+        assert_eq!(PathBuf::from(resolved), target.join("missing/project"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn resolve_file_path_joins_relative_to_cwd() {
         // Use a non-existent cwd so we exercise the lexical path.
@@ -719,6 +869,100 @@ mod tests {
     fn resolve_file_path_lexical_collapses_dotdot() {
         let resolved = resolve_file_path("../sibling/file", "/nonexistent/a/b");
         assert_eq!(resolved, "/nonexistent/a/sibling/file");
+    }
+
+    #[test]
+    fn canonicalize_allow_missing_handles_a_deep_suffix_iteratively() {
+        let root = std::env::temp_dir();
+        let mut path = root.clone();
+        let mut suffix = PathBuf::new();
+        for _ in 0..256 {
+            path.push("x");
+            suffix.push("x");
+        }
+
+        let resolved = canonicalize_allow_missing(&path).expect("resolve deep missing suffix");
+        let expected = normalize_path(&std::fs::canonicalize(root).unwrap().join(suffix));
+        assert_eq!(resolved, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_file_path_canonicalizes_symlinked_parent_for_missing_leaf() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "prempti-resolve-missing-symlink-{}",
+            std::process::id()
+        ));
+        let project = root.join("project");
+        let sensitive = root.join("sensitive");
+        let link = project.join("link");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&sensitive).unwrap();
+        symlink(&sensitive, &link).unwrap();
+
+        let resolved = resolve_file_path("link/new-dir/new-key", &project.to_string_lossy());
+        assert_eq!(PathBuf::from(resolved), sensitive.join("new-dir/new-key"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_file_path_follows_broken_final_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "prempti-resolve-broken-symlink-{}",
+            std::process::id()
+        ));
+        let project = root.join("project");
+        let sensitive = root.join("sensitive");
+        let link = project.join("new-key");
+        let target = sensitive.join("new-key");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&sensitive).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let resolved = resolve_file_path("new-key", &project.to_string_lossy());
+        assert_eq!(PathBuf::from(resolved), target);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parsed_event_preserves_sensitive_symlink_access_name() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "prempti-access-name-symlink-{}",
+            std::process::id()
+        ));
+        let target = root.join("ordinary-config");
+        let alias = root.join(".env");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&target, "value=test\n").unwrap();
+        symlink(&target, &alias).unwrap();
+
+        let event = serde_json::json!({
+            "cwd": root,
+            "tool_name": "Write",
+            "tool_input": {"file_path": alias, "content": "value=new\n"}
+        });
+        let p = payload_with(&event.to_string());
+        let mut pe = ParsedEvent::default();
+        assert_eq!(pe.file_name(&p), Some(".env"));
+        assert_eq!(
+            pe.real_file_path(&p),
+            Some(target.to_string_lossy().as_ref())
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     // ------------------------------------------------------------------
@@ -753,8 +997,10 @@ mod tests {
         assert_eq!(pe.agent_turn_id(&p), Some(""));
         assert_eq!(pe.cwd(&p), Some("/nonexistent-cwd-999"));
         assert_eq!(pe.real_cwd(&p), Some("/nonexistent-cwd-999"));
+        assert_eq!(pe.real_cwd_prefix(&p), Some("/nonexistent-cwd-999/"));
         assert_eq!(pe.tool_name(&p), Some("Write"));
         assert_eq!(pe.file_path(&p), Some("out.txt"));
+        assert_eq!(pe.file_name(&p), Some("out.txt"));
         assert_eq!(pe.real_file_path(&p), Some("/nonexistent-cwd-999/out.txt"));
         assert_eq!(pe.tool_input_command(&p), Some(""));
 
@@ -780,8 +1026,10 @@ mod tests {
         assert_eq!(pe.agent_turn_id(&p), Some(""));
         assert_eq!(pe.cwd(&p), Some(""));
         assert_eq!(pe.real_cwd(&p), Some(""));
+        assert_eq!(pe.real_cwd_prefix(&p), Some(""));
         assert_eq!(pe.tool_name(&p), Some(""));
         assert_eq!(pe.file_path(&p), Some(""));
+        assert_eq!(pe.file_name(&p), Some(""));
         assert_eq!(pe.real_file_path(&p), Some(""));
         assert_eq!(pe.tool_input_command(&p), Some(""));
         // tool_input with no field serializes to the default empty object.
@@ -914,6 +1162,7 @@ mod tests {
         // file_path takes from patch_path for synthetic apply_patch events
         // even though apply_patch's tool_input doesn't carry file_path.
         assert_eq!(pe.file_path(&encoded), Some("src/new.rs"));
+        assert_eq!(pe.file_name(&encoded), Some("new.rs"));
         // real_file_path resolves against agent.cwd as for any other event.
         assert_eq!(pe.real_file_path(&encoded), Some("/work/src/new.rs"));
     }

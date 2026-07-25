@@ -84,7 +84,7 @@ One Falco data source: **`coding_agent`**. Two field namespaces:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `correlation.id` | u64 | Broker-assigned unique ID for this event (monotonic counter, always > 0) |
+| `correlation.id` | u64 | Broker-assigned cryptographically random correlation nonce (always > 0) |
 | `agent.name` | string | Coding agent identifier (`claude_code` or `codex`) |
 | `agent.os` | string | Host OS — `linux`, `macos`, `windows`, or `unknown` (static per build, derived from `cfg!(target_os)`) |
 | `agent.pid` | u64 | PID of the agent process that invoked the hook (the interceptor's immediate parent). `0` when the platform lookup fails. Lets a side-by-side vanilla Falco correlate hook events with syscall events emitted by the same agent instance via `proc.apid[]`. |
@@ -92,11 +92,13 @@ One Falco data source: **`coding_agent`**. Two field namespaces:
 | `agent.session_id` | string | Session identifier |
 | `agent.cwd` | string | Working directory, raw from the hook JSON (`cwd` field on both Claude Code and Codex) |
 | `agent.real_cwd` | string | Working directory, resolved to absolute canonical path (symlinks resolved if exists, lexical normalization otherwise) |
+| `agent.real_cwd_prefix` | string | `agent.real_cwd` with one trailing `/` (root paths are unchanged). Use for path-segment-aware field-to-field prefix comparisons. |
 | `tool.use_id` | string | Tool call identifier (`tool_use_id`, raw value). Present on Claude Code hooks and Codex `PreToolUse`; absent on Codex `PermissionRequest`. May be empty. |
 | `tool.name` | string | Tool name (e.g., `Bash`, `Write`, `Edit` for Claude Code; `Bash`, `apply_patch`, `mcp__<server>__<tool>` for Codex) |
 | `tool.input` | string | Full tool input as JSON |
 | `tool.input_command` | string | Shell command (Bash tool calls) |
 | `tool.file_path` | string | Target file path. Raw from `tool_input.file_path` for Claude Code's `Write`/`Edit`/`Read`; for Codex `apply_patch` synthetic events the broker injects the per-event path parsed from the patch envelope. Empty otherwise. |
+| `tool.file_name` | string | Final component of `tool.file_path` before symlink resolution. Use alongside the canonical basename for name-based policies. |
 | `tool.real_file_path` | string | Target file path, resolved to absolute canonical path. Relative paths resolved against `agent.cwd`. Populated whenever `tool.file_path` is. |
 | `tool.patch_op` | string | Per-event apply_patch operation for Codex synthetic events: `Add`, `Update`, `Delete`, or `Move`. Empty for all other events. |
 | `agent.permission_mode` | string | Session permission mode reported by the agent (e.g., `default`, `acceptEdits`, `plan`, `bypassPermissions`; Codex also emits `dontAsk`) |
@@ -108,7 +110,8 @@ This schema is agent-agnostic. The `agent.name` field distinguishes which coding
 
 Path fields come in raw/real pairs:
 - **Raw** (`agent.cwd`, `tool.file_path`): exactly as reported in the hook JSON for Claude Code, or as injected by the broker per synthetic event for Codex `apply_patch`. Use for display and audit.
-- **Real** (`agent.real_cwd`, `tool.real_file_path`): resolved via `canonicalize` (symlinks resolved, absolute). Falls back to lexical normalization if the path doesn't exist yet (common for `Write` / `Add`). Use for policy matching.
+- **Real** (`agent.real_cwd`, `tool.real_file_path`): resolved via `canonicalize` (symlinks resolved, absolute). For a path that does not exist yet (common for `Write` / `Add`), the nearest existing ancestor is canonicalized before the missing suffix is appended; a fully unresolvable path falls back to lexical normalization. Use for policy matching.
+- **Access name** (`tool.file_name`): the platform-aware final component before symlink resolution. Name-based policies should match this field **or** `basename(tool.real_file_path)` so neither a sensitive alias nor a sensitive target can be hidden by a symlink.
 
 ### Codex apply_patch: one event per touched path
 
@@ -119,8 +122,8 @@ Each synthetic event carries `tool.patch_op` (Add/Update/Delete/Move) and a sing
 Malformed apply_patch envelopes fail closed: the broker writes a deny response with the parse error as the reason and never enqueues events.
 
 **Rule authoring notes**:
-- When comparing one field against another in Falco rule conditions, use the `val()` transformer. For example: `tool.real_file_path startswith val(agent.real_cwd)`. Without `val()`, the RHS is treated as a literal string, not a field reference.
-- Use the `basename()` transformer to extract the file name from a path. For example: `basename(tool.file_path) = ".env"` matches any `.env` file regardless of directory.
+- When comparing one field against another in Falco rule conditions, use the `val()` transformer. For path containment, compare equality with `agent.real_cwd` or use `tool.real_file_path startswith val(agent.real_cwd_prefix)`; the trailing slash prevents sibling-prefix collisions. Without `val()`, the RHS is treated as a literal string, not a field reference.
+- For name-based policies, match both the access name and canonical target name: `tool.file_name = ".env" or basename(tool.real_file_path) = ".env"`. The first catches a sensitive symlink alias; the second catches an innocuous alias that resolves to a sensitive target. `tool.file_name` is platform-aware, and `tool.real_file_path` uses forward slashes on every platform.
 - For rules that care about the destructive operation type (e.g. gating only deletes), pattern-match on `tool.patch_op` directly: `tool.patch_op = "Delete" and tool.real_file_path startswith "/etc/"`. Otherwise prefer `is_write_tool` which covers all four ops uniformly.
 
 ### Rule output convention
@@ -167,7 +170,7 @@ See [`rules/README.md`](rules/README.md) for the full output convention and exam
 
 ### http_output for alert feedback
 
-Falco sends alerts to the plugin's embedded HTTP server via `http_output` (localhost). This avoids `file_output` (unbounded file growth, dual-purpose conflicts) and keeps everything in-process. Requires `json_output: true` in Falco config so the broker can parse tags and extract correlation IDs.
+Falco sends alerts to the plugin's embedded HTTP server via `http_output` (localhost). This avoids `file_output` (unbounded file growth, dual-purpose conflicts) and keeps everything in-process. Requires `json_output: true` in Falco config so the broker can parse tags and extract correlation IDs. The loopback channel is intentionally unauthenticated. Random, short-lived correlation IDs mitigate blind guessing and must not be replaced with counters, but they are not an authentication boundary: a local process that learns a live ID can submit a matching alert.
 
 Note: Falco's alert delivery is asynchronous — alerts are pushed to an internal queue and delivered by a worker thread. Since delivery is to localhost, latency is sub-millisecond. The batch-completion mechanism provides the synchronization guarantee.
 

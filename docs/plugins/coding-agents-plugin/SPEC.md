@@ -101,8 +101,8 @@ Background thread spawned in `Plugin::new()`. Listens on a Unix domain socket fo
 - **Bind**: `config.socket_path` (default `~/.prempti/run/broker.sock`)
 - **Protocol**: Newline-terminated JSON, one request per connection
 - **Read timeout**: 5 seconds (prevents slow connections from blocking the accept loop)
-- **Default flow** (single-event): read request → validate → assign `correlation.id` → register in broker (`expected_events = 1`) → enqueue one event
-- **Codex apply_patch flow** (multi-event multiplex): read request → validate → parse the patch envelope from `tool_input.command` → for each `(operation, path)` tuple, build a per-event payload with `tool_input.command` rewritten to just that hunk's slice wrapped in a fresh `*** Begin Patch ... *** End Patch` envelope → assign one shared `correlation.id` → register in broker with `expected_events = N` → enqueue N events. Malformed envelopes fail closed: a deny response is written directly to the interceptor socket and no broker entry is created. See [`docs/hooks/codex/SPEC.md`](../../hooks/codex/SPEC.md) for the wire shape that triggers this path.
+- **Default flow** (single-event): read request → validate → assign a random `correlation.id` nonce → register in broker (`expected_events = 1`) → enqueue one event
+- **Codex apply_patch flow** (multi-event multiplex): read request → validate → parse the patch envelope from `tool_input.command` → for each `(operation, path)` tuple, build a per-event payload with `tool_input.command` rewritten to just that hunk's slice wrapped in a fresh `*** Begin Patch ... *** End Patch` envelope → assign one shared, random `correlation.id` nonce → register in broker with `expected_events = N` → enqueue N events. Malformed envelopes or failure to obtain OS randomness fail closed. See [`docs/hooks/codex/SPEC.md`](../../hooks/codex/SPEC.md) for the wire shape that triggers this path.
 
 ### Event Queue (`crossbeam-channel`)
 
@@ -126,7 +126,7 @@ Implements `ExtractPlugin` with per-event caching via `ExtractContext`.
 
 | Field | Type | Source |
 |-------|------|--------|
-| `correlation.id` | u64 | Broker-assigned monotonic counter (from payload header). Multiple events from one Codex `apply_patch` invocation share the same `correlation.id`. |
+| `correlation.id` | u64 | Broker-assigned cryptographically random correlation nonce (from payload header). Multiple events from one Codex `apply_patch` invocation share the same `correlation.id`. |
 | `agent.name` | string | Wire protocol `agent_name` field (`claude_code` or `codex`) |
 | `agent.os` | string | Compile-time `cfg!(target_os)` — `linux`, `macos`, `windows`, or `unknown` (static per build, not parsed from the payload) |
 | `agent.pid` | u64 | PID of the agent process that invoked the hook (the interceptor's immediate parent). `0` when the platform lookup fails. |
@@ -138,12 +138,14 @@ Implements `ExtractPlugin` with per-event caching via `ExtractContext`.
 | `agent.turn_id` | string | `event.turn_id` — finer correlation than `session_id` (Codex-only; empty for Claude Code) |
 | `agent.cwd` | string | `event.cwd` (raw) |
 | `agent.real_cwd` | string | `event.cwd` resolved via `canonicalize` + lexical fallback |
+| `agent.real_cwd_prefix` | string | `agent.real_cwd` with one trailing `/`, for path-segment-aware prefix comparisons |
 | `tool.use_id` | string | `event.tool_use_id` (present on Claude Code hooks and Codex `PreToolUse`; absent on Codex `PermissionRequest`) |
 | `tool.name` | string | `event.tool_name` (e.g. `Bash`, `Write`, `Edit` for Claude Code; `Bash`, `apply_patch`, `mcp__<server>__<tool>` for Codex) |
 | `tool.input` | string | `event.tool_input` as JSON string. For Codex `apply_patch` synthetic events, the broker has already rewritten `tool_input.command` to just this hunk's slice. |
 | `tool.input_command` | string | `event.tool_input.command` (Bash only) |
 | `tool.file_path` | string | Raw from `event.tool_input.file_path` for Claude Code (`Write`/`Edit`/`Read`); broker-injected per-event path for Codex `apply_patch` synthetic events. Empty otherwise. |
-| `tool.real_file_path` | string | Resolved absolute path. Populated whenever `tool.file_path` is. |
+| `tool.file_name` | string | Platform-aware final component of `tool.file_path` before symlink resolution. Name-based policies combine this with the canonical basename. |
+| `tool.real_file_path` | string | Resolved absolute path. Existing ancestors are canonicalized before a missing suffix is appended, so symlinked parents are preserved for new files. Populated whenever `tool.file_path` is. |
 | `tool.patch_op` | string | Per-event operation for Codex `apply_patch` synthetic events: `Add`, `Update`, `Delete`, or `Move`. Empty for all other events. |
 
 Event source restriction: `CodingAgentPayload` with `EventSource::SOURCE = Some("coding_agent")` prevents extraction from syscall events.
@@ -156,14 +158,14 @@ Background thread spawned in `Plugin::new()`. Receives Falco JSON alerts via `ht
 - **Library**: `tiny_http` (synchronous, minimal)
 - **Response**: 200 OK immediately (must be fast — blocks Falco's output worker)
 - **Body limit**: 1 MB
-- **Alert parsing**: Extract `correlation.id` from `output_fields` (u64), classify tags
+- **Alert parsing**: Extract `correlation.id` from `output_fields` (u64), classify tags. Only a live ID can affect a pending request; unknown IDs are ignored. Randomness mitigates blind guessing but does not authenticate the alert.
 
 ### Broker (`broker.rs`)
 
 Tracks pending requests and resolves verdicts. Shared via `Arc<Broker>` across all threads.
 
 - **Pending map**: `DashMap<u64, PendingRequest>` keyed by `correlation.id`
-- **Correlation ID**: Monotonic `AtomicU64` counter (starts at 1, always > 0)
+- **Correlation ID**: Cryptographically random non-zero `u64`, generated from the operating system for each wire request. It mitigates blind guessing of a pending ID. The loopback HTTP listener is intentionally unauthenticated, so this nonce is defense in depth rather than an authentication boundary.
 - **Wire ID**: The interceptor's original request `id` (stored per-request, used in the verdict response)
 - **`expected_events` counter**: `AtomicU64` per pending request, set at register time. `1` for ordinary single-event flows (every hook except Codex `apply_patch`), `N` for the multi-file `apply_patch` multiplex. `apply_seen` decrements; the broker only resolves on the last seen (the call that brings the counter to 0). `apply_deny` short-circuits regardless of remaining seens.
 - **Mode flags**: `monitor_mode` and `passthrough` `AtomicBool`s, set from plugin config on init
@@ -250,7 +252,7 @@ Required for verdict resolution. Must be loaded as the last rule file.
   tags: [coding_agent_seen]
 ```
 
-Since `correlation.id` is a broker-assigned monotonic counter starting at 1, this condition is always true for every event generated by the broker.
+Since every broker-assigned `correlation.id` is non-zero, this condition is always true for every event generated by the broker.
 
 **Critical**: The seen rule uses `priority: DEBUG`. Falco's `min_priority` (aka `priority`) config filters rules at load time — if set above DEBUG, the seen rule is silently dropped and verdict resolution breaks (all tool calls hang). The plugin config fragment (`falco.coding_agents_plugin.yaml`) forces `priority: debug` to prevent this.
 
@@ -262,3 +264,4 @@ Since `correlation.id` is a broker-assigned monotonic counter starting at 1, thi
 4. **`Plugin::Drop` only runs on graceful shutdown**: on Linux, Falco's `SIGTERM` handler tears the plugin down cleanly. On macOS and Windows, Falco has no signal handler — the service manager terminates the process, so `Drop` is skipped. Resources are still reclaimed correctly: TCP listener via the kernel, AF_UNIX socket file via `prepare_listener`'s stale-file cleanup on next start, threads via process exit.
 5. **Wire request size cap.** The socket server's read cap is `max_request_bytes` (default 5 MiB, configurable in plugin `init_config`, clamped to `[4 KiB, 64 MiB]`). The interceptor's matching `PREMPTI_INPUT_MAX_BYTES` (default 4 MiB) bounds what reaches the broker in the first place; envelope overhead is the gap. Raise both knobs in tandem to support very large `apply_patch` payloads.
 6. **Codex `permission_mode = "dontAsk"` × `PermissionRequest` interaction is unverified at runtime**: the multi-event multiplex and the verdict mapping (`ask → deny + reason` on both mounts) handle this safely on paper, but exact firing semantics of `PermissionRequest` under `dontAsk` are still inferred from upstream source, not observed.
+7. **Loopback HTTP alerts are unauthenticated**: the receiver trusts a correctly shaped alert carrying a live `correlation.id`. Random nonces make blind guessing impractical, but a local process that learns a live ID can submit a matching deny/ask/seen alert. This is an explicit threat-model boundary, not transport authentication.
